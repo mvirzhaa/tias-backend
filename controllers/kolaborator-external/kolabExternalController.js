@@ -37,16 +37,45 @@ exports.addKolaborator = asyncHandler(async (req, res) => {
 });
 
 exports.getKolaborator = asyncHandler(async (req, res) => {
-  const data = await DB.query("SELECT * FROM kolab_external");
+  const { page, limit, search } = req.query;
 
-  if (!data.rows.length) {
-    res.status(404);
-    throw new Error("Data not found.");
+  let queryWhere = "";
+  const values = [];
+
+  if (search && search.trim() !== "") {
+    queryWhere = "WHERE UPPER(nama) LIKE UPPER($1) OR UPPER(negara) LIKE UPPER($1) OR UPPER(email) LIKE UPPER($1) OR nik LIKE $1";
+    values.push(`%${search.trim()}%`);
   }
 
-  res.status(201).json({
-    data: data.rows,
-  });
+  if (page && limit) {
+    const pageNum = parseInt(page, 10) || 1;
+    const limitNum = parseInt(limit, 10) || 10;
+    const offset = (pageNum - 1) * limitNum;
+
+    const countQuery = `SELECT COUNT(*) FROM kolab_external ${queryWhere}`;
+    const totalResult = await DB.query(countQuery, values);
+    const totalData = parseInt(totalResult.rows[0].count, 10);
+
+    const dataQuery = `SELECT * FROM kolab_external ${queryWhere} ORDER BY nama ASC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`;
+    const result = await DB.query(dataQuery, [...values, limitNum, offset]);
+
+    res.status(200).json({
+      status: "success",
+      data: result.rows,
+      totalData,
+      currentPage: pageNum,
+      totalPages: Math.ceil(totalData / limitNum),
+    });
+  } else {
+    const dataQuery = `SELECT * FROM kolab_external ${queryWhere} ORDER BY nama ASC`;
+    const result = await DB.query(dataQuery, values);
+
+    res.status(200).json({
+      status: "success",
+      data: result.rows,
+      totalData: result.rows.length,
+    });
+  }
 });
 
 exports.detailKolaborator = asyncHandler(async (req, res) => {
