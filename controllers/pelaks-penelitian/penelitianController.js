@@ -280,6 +280,8 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
   const findDataPenelitian = await DB.query(
     `SELECT tb_penelitian.*, 
             kategori_publikasi.nama_kategori,
+            kategori_publikasi.tingkatan,
+            kategori_publikasi.point,
             kelompok_bidang.nama AS nama_kelompok_bidang,
             skim_kegiatan.nama AS nama_skim_kegiatan
      FROM tb_penelitian 
@@ -297,6 +299,7 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
             COALESCE(tb_data_pribadi.nama_lengkap, kolab_external.nama) AS nama_lengkap,
             kolab_external.nama AS nama_external,
             kolab_external.negara AS negara_external,
+            kolab_external.instansi AS instansi_external,
             kolab_external.email AS email_external
      FROM anggota_penelitian 
      LEFT JOIN tb_users ON tb_users.user_id = anggota_penelitian.user_id 
@@ -904,12 +907,46 @@ exports.getMasterSkimKegiatan = asyncHandler(async (req, res) => {
 });
 
 exports.getMasterKolaboratorExternal = asyncHandler(async (req, res) => {
+  const { search, q, all } = req.query;
+  const keyword = (search || q || "").trim();
+
+  // Jika all=true, kembalikan semua data (untuk keperluan khusus)
+  if (all === "true") {
+    const result = await DB.query(
+      "SELECT ext_id, nama, negara, instansi, jenkel, nik, email, no_hp FROM kolab_external ORDER BY nama ASC"
+    );
+    return res.status(200).json({
+      status: "success",
+      data: result.rows,
+      totalData: result.rows.length,
+    });
+  }
+
+  // Jika kata kunci kosong, jangan muat seluruh data tabel (ringan dan hemat memori dropdown)
+  if (keyword === "") {
+    return res.status(200).json({
+      status: "success",
+      data: [],
+      totalData: 0,
+    });
+  }
+
+  // Pencarian maksimal 10 hasil berdasarkan nama, NIK, atau instansi
   const result = await DB.query(
-    "SELECT ext_id, nama, negara, jenkel, email, no_hp FROM kolab_external ORDER BY nama ASC"
+    `SELECT ext_id, nama, negara, instansi, jenkel, nik, email, no_hp 
+     FROM kolab_external 
+     WHERE UPPER(nama) LIKE UPPER($1) 
+        OR nik LIKE $1 
+        OR UPPER(instansi) LIKE UPPER($1) 
+     ORDER BY nama ASC 
+     LIMIT 10`,
+    [`%${keyword}%`]
   );
+
   res.status(200).json({
     status: "success",
     data: result.rows,
+    totalData: result.rows.length,
   });
 });
 // ===================== END MASTER DATA PENELITIAN ================

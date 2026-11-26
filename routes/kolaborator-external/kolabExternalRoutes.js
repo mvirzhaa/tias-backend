@@ -11,6 +11,7 @@ const router = express.Router();
 
 // ============= KOLABORATOR EXTERNAL ======================
 // RESTful endpoints
+router.get("/search", protected, getKolaborator);
 router.get("/", protected, getKolaborator);
 router.post("/", protected, addKolaborator);
 router.get("/:extId", protected, detailKolaborator);
