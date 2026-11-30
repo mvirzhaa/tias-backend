@@ -80,15 +80,37 @@ app.use(router);
 // error handler
 app.use(errorHandler);
 
+// Global process error handlers agar server tidak mendadak mati saat ada unhandled error/rejection
+process.on("unhandledRejection", (reason, promise) => {
+  console.error("Unhandled Rejection at:", promise, "reason:", reason);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("Uncaught Exception thrown:", error);
+});
+
 const startServer = () => {
   const PORT = process.env.PORT || 5000;
-  try {
-    app.listen(PORT, () => {
-      console.log(`Server Running On Port: ${PORT}`);
-    });
-  } catch (error) {
-    console.log(error);
-  }
+  const server = app.listen(PORT, () => {
+    console.log(`Server Running On Port: ${PORT}`);
+  });
+
+  server.on("error", (error) => {
+    if (error.code === "EADDRINUSE") {
+      console.error(
+        `\n[PORT CONFLICT] Port ${PORT} sedang dipakai oleh proses lain (zombie process).`
+      );
+      console.error(
+        `Jalankan perintah ini di PowerShell untuk mematikannya:`
+      );
+      console.error(
+        `Stop-Process -Id (Get-NetTCPConnection -LocalPort ${PORT}).OwningProcess -Force\n`
+      );
+      process.exit(1);
+    } else {
+      console.error("Server error:", error);
+    }
+  });
 };
 
 startServer();

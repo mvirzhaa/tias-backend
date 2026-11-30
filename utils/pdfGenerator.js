@@ -31,9 +31,12 @@ const generateQrBase64 = async (suratId) => {
 const _pdfmake = require("pdfmake");
 const _vfs = require("pdfmake/build/vfs_fonts");
 
-Object.keys(_vfs).forEach((key) => {
-  _pdfmake.virtualfs.writeFileSync(key, Buffer.from(_vfs[key], "base64"));
-});
+const _virtualfs = _pdfmake.sharedVirtualfs || _pdfmake.virtualfs;
+if (_virtualfs && typeof _virtualfs.writeFileSync === "function") {
+  Object.keys(_vfs).forEach((key) => {
+    _virtualfs.writeFileSync(key, Buffer.from(_vfs[key], "base64"));
+  });
+}
 
 _pdfmake.addFonts({
   Roboto: {

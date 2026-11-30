@@ -306,12 +306,18 @@ exports.getKolaborator = asyncHandler(async (req, res) => {
   }
 
   // Mode autocomplete dosen:
-  // Jika kata kunci kosong, jangan muat seluruh data tabel (ringan dan hemat memori)
+  // Jika kata kunci kosong, muat maksimal 10 data pertama agar muncul pilihan awal (bisa scroll)
   if (keyword === "") {
+    const result = await DB.query(
+      `SELECT ext_id, nama, negara, instansi, jenkel, nik, email, no_hp 
+       FROM kolab_external 
+       ORDER BY nama ASC 
+       LIMIT 10`
+    );
     return res.status(200).json({
       status: "success",
-      data: [],
-      totalData: 0,
+      data: result.rows,
+      totalData: result.rows.length,
     });
   }
 
