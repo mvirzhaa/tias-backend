@@ -13,6 +13,7 @@ const {
   filterDataPublikasi,
   rejectStatusPublikasi,
   approveStatusPublikasi,
+  getOpsiPenelitian,
 } = require("../../controllers/pelaks-penelitian/publikasiKaryaController");
 const {
   publikasiKaryaUpload,
@@ -44,6 +45,7 @@ router.patch(
   rejectStatusPublikasi
 );
 router.get("/filter", protected, filterDataPublikasi);
+router.get("/opsiPenelitian", protected, getOpsiPenelitian);
 // ============= END PENELITIAN =====================
 
 // ============= DOKUMEN PUBLIKASI ==============
