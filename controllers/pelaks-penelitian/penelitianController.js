@@ -50,6 +50,28 @@ const isValidUUIDHelper = (id) =>
   typeof id === "string" &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id.trim());
 
+/**
+ * Hak kelola Penelitian (Edit, Tambah/Edit/Hapus Dokumen, Hapus Penelitian):
+ * HANYA Admin, Pembuat (tb_penelitian.user_id), atau Ketua Penelitian (peran = 'ketua').
+ * Anggota biasa hanya memiliki akses lihat.
+ */
+async function hasPenelitianManageAccess(
+  client,
+  penelitianId,
+  creatorUserId,
+  userLoginId,
+  isAdmin
+) {
+  if (isAdmin || creatorUserId === userLoginId) return true;
+  const check = await client.query(
+    `SELECT 1 FROM anggota_penelitian
+     WHERE penelitian_id = $1 AND user_id = $2 AND LOWER(TRIM(peran)) = 'ketua'
+     LIMIT 1`,
+    [penelitianId, userLoginId]
+  );
+  return check.rows.length > 0;
+}
+
 async function parseAndValidatePenelitianDocs(req, existingDocsMap = null, res = null) {
   const data = req.body;
   const uploadedFiles = getAllUploadedFiles(req);
@@ -360,70 +382,122 @@ exports.getDataPenelitian = asyncHandler(async (req, res) => {
   const userLoginId = req.user.user_id;
   const dataQuery = req.query;
 
-  if (
-    dataQuery.judul_kegiatan ||
-    dataQuery.tahun_pelaksanaan ||
-    dataQuery.lama_kegiatan ||
-    dataQuery.status
-  ) {
-    const judul_kegiatan = dataQuery.judul_kegiatan || null;
-    const tahun_pelaksanaan = dataQuery.tahun_pelaksanaan || null;
-    const lama_kegiatan = dataQuery.lama_kegiatan || null;
-    const status = dataQuery.status || null;
+  const page = Math.max(parseInt(dataQuery.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(dataQuery.limit, 10) || 10, 1), 100);
+  const offset = (page - 1) * limit;
 
-    const findData = await DB.query(
-      `SELECT * FROM filter_data_penelitian($1, $2, $3, $4, $5)`,
-      [judul_kegiatan, tahun_pelaksanaan, lama_kegiatan, userLoginId, status]
-    );
+  const SORT_WHITELIST = {
+    penelitian_id: "tb_penelitian.penelitian_id",
+    status: "tb_penelitian.status",
+    judul_kegiatan: "tb_penelitian.judul_kegiatan",
+    tahun_kegiatan: "tb_penelitian.tahun_kegiatan",
+    tahun_pelaksanaan: "tb_penelitian.tahun_pelaksanaan",
+    lama_kegiatan: "tb_penelitian.lama_kegiatan",
+    created_at: "tb_penelitian.created_at",
+  };
 
-    res.status(201).json({
-      data: findData.rows,
-    });
-  } else {
-    const page = dataQuery.page || 1;
-    const limit = dataQuery.limit || 10;
+  const sortCol = SORT_WHITELIST[dataQuery.sortByName] || "tb_penelitian.created_at";
+  const sortDir =
+    String(dataQuery.sorting || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
 
-    const offset = (page - 1) * limit;
+  const ownershipWhere = `
+    tb_penelitian.is_deleted = false
+    AND (
+      tb_penelitian.user_id = $1
+      OR EXISTS (
+        SELECT 1 FROM anggota_penelitian ap
+        WHERE ap.penelitian_id = tb_penelitian.penelitian_id AND ap.user_id = $1
+      )
+    )
+  `;
 
-    const ownershipWhere = `(tb_penelitian.user_id = $1 OR EXISTS (SELECT 1 FROM anggota_penelitian ap WHERE ap.penelitian_id = tb_penelitian.penelitian_id AND ap.user_id = $1))`;
+  const clauses = [ownershipWhere];
+  const params = [userLoginId];
 
-    const dataPenelitian = await DB.query(
-      `SELECT tb_penelitian.*, 
-              kategori_publikasi.nama_kategori, 
-              kategori_publikasi.point, 
-              kategori_publikasi.tingkatan,
-              kelompok_bidang.nama AS nama_kelompok_bidang,
-              skim_kegiatan.nama AS nama_skim_kegiatan
-       FROM tb_penelitian 
-       LEFT JOIN kategori_publikasi ON tb_penelitian.kategori_id = kategori_publikasi.id 
-       LEFT JOIN kelompok_bidang ON kelompok_bidang.id = tb_penelitian.kelompok_bidang_id
-       LEFT JOIN skim_kegiatan ON skim_kegiatan.id = tb_penelitian.skim_id
-       WHERE ${ownershipWhere} AND tb_penelitian.is_deleted = $2 
-       ORDER BY tb_penelitian.created_at DESC
-       LIMIT $3 OFFSET $4`,
-      [userLoginId, false, limit, offset]
-    );
-
-    const jumlahData = await DB.query(
-      `SELECT COUNT(*) FROM tb_penelitian WHERE ${ownershipWhere} AND tb_penelitian.is_deleted = $2`,
-      [userLoginId, false]
-    );
-
-    const jumlahDataAcc = await DB.query(
-      `SELECT COUNT(*) FROM tb_penelitian WHERE ${ownershipWhere} AND tb_penelitian.status = $2 AND tb_penelitian.is_deleted = $3`,
-      [userLoginId, 1, false]
-    );
-
-    res.status(201).json({
-      data: dataPenelitian.rows,
-      totalData: jumlahData.rows[0].count,
-      totalDataAcc: jumlahDataAcc.rows[0].count,
-    });
+  if (dataQuery.judul_kegiatan && String(dataQuery.judul_kegiatan).trim() !== "") {
+    params.push(`%${String(dataQuery.judul_kegiatan).trim()}%`);
+    clauses.push(`tb_penelitian.judul_kegiatan ILIKE $${params.length}`);
   }
+  if (dataQuery.tahun_pelaksanaan && String(dataQuery.tahun_pelaksanaan).trim() !== "") {
+    params.push(String(dataQuery.tahun_pelaksanaan).trim());
+    clauses.push(`tb_penelitian.tahun_pelaksanaan = $${params.length}`);
+  }
+  if (dataQuery.lama_kegiatan && String(dataQuery.lama_kegiatan).trim() !== "") {
+    params.push(String(dataQuery.lama_kegiatan).trim());
+    clauses.push(`tb_penelitian.lama_kegiatan = $${params.length}`);
+  }
+  if (
+    dataQuery.status !== undefined &&
+    dataQuery.status !== null &&
+    String(dataQuery.status).trim() !== ""
+  ) {
+    const parsedStatus = parseInt(dataQuery.status, 10);
+    if (!isNaN(parsedStatus)) {
+      params.push(parsedStatus);
+      clauses.push(`tb_penelitian.status = $${params.length}`);
+    }
+  }
+
+  const whereSql = clauses.join(" AND ");
+  const dataParams = [...params, limit, offset];
+
+  const dataSql = `
+    SELECT
+      tb_penelitian.*,
+      kategori_publikasi.nama_kategori,
+      kategori_publikasi.point,
+      kategori_publikasi.tingkatan,
+      kelompok_bidang.nama AS nama_kelompok_bidang,
+      skim_kegiatan.nama AS nama_skim_kegiatan,
+      (tb_penelitian.user_id = $1) AS is_creator,
+      EXISTS (
+        SELECT 1 FROM anggota_penelitian ap
+        WHERE ap.penelitian_id = tb_penelitian.penelitian_id
+          AND ap.user_id = $1
+          AND LOWER(TRIM(ap.peran)) = 'ketua'
+      ) AS is_ketua,
+      (
+        tb_penelitian.user_id = $1
+        OR EXISTS (
+          SELECT 1 FROM anggota_penelitian ap
+          WHERE ap.penelitian_id = tb_penelitian.penelitian_id
+            AND ap.user_id = $1
+            AND LOWER(TRIM(ap.peran)) = 'ketua'
+        )
+      ) AS is_owner
+    FROM tb_penelitian
+    LEFT JOIN kategori_publikasi ON tb_penelitian.kategori_id = kategori_publikasi.id
+    LEFT JOIN kelompok_bidang ON kelompok_bidang.id = tb_penelitian.kelompok_bidang_id
+    LEFT JOIN skim_kegiatan ON skim_kegiatan.id = tb_penelitian.skim_id
+    WHERE ${whereSql}
+    ORDER BY ${sortCol} ${sortDir}
+    LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+  `;
+
+  const countSql = `SELECT COUNT(*) FROM tb_penelitian WHERE ${whereSql}`;
+  const countAccSql = `SELECT COUNT(*) FROM tb_penelitian WHERE ${ownershipWhere} AND tb_penelitian.status = 1`;
+
+  const [dataPenelitian, jumlahData, jumlahDataAcc] = await Promise.all([
+    DB.query(dataSql, dataParams),
+    DB.query(countSql, params),
+    DB.query(countAccSql, [userLoginId]),
+  ]);
+
+  res.status(201).json({
+    data: dataPenelitian.rows,
+    totalData: jumlahData.rows[0].count,
+    totalDataAcc: jumlahDataAcc.rows[0].count,
+  });
 });
 
 exports.detailDataPenelitian = asyncHandler(async (req, res) => {
   const { penelitianId } = req.params;
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
+
+  if (!isValidUUIDHelper(penelitianId)) {
+    return res.status(404).json({ message: "Data not found" });
+  }
 
   const findDataPenelitian = await DB.query(
     `SELECT tb_penelitian.*, 
@@ -436,9 +510,15 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
      LEFT JOIN kategori_publikasi ON kategori_publikasi.id = tb_penelitian.kategori_id 
      LEFT JOIN kelompok_bidang ON kelompok_bidang.id = tb_penelitian.kelompok_bidang_id
      LEFT JOIN skim_kegiatan ON skim_kegiatan.id = tb_penelitian.skim_id
-     WHERE penelitian_id = $1`,
+     WHERE tb_penelitian.penelitian_id = $1 AND tb_penelitian.is_deleted = false`,
     [penelitianId]
   );
+
+  if (!findDataPenelitian.rows.length) {
+    return res.status(404).json({ message: "Data not found" });
+  }
+
+  const penRow = findDataPenelitian.rows[0];
 
   const anggotaPenelitian = await DB.query(
     `SELECT anggota_penelitian.*, 
@@ -457,6 +537,22 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
     [penelitianId]
   );
 
+  const isCreator = penRow.user_id === userLoginId;
+  const isInternalMember = anggotaPenelitian.rows.some(
+    (a) => a.user_id === userLoginId
+  );
+  const isKetua = anggotaPenelitian.rows.some(
+    (a) =>
+      a.user_id === userLoginId &&
+      String(a.peran || "").trim().toLowerCase() === "ketua"
+  );
+
+  if (!isAdmin && !isCreator && !isInternalMember) {
+    return res.status(403).json({
+      message: "Anda tidak memiliki akses untuk melihat penelitian ini.",
+    });
+  }
+
   const findDataDokumen = await DB.query(
     `SELECT dokumen_penelitian.*, 
             jenis_dokumen.nama AS nama_jenis_dokumen
@@ -466,9 +562,16 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
     [penelitianId]
   );
 
+  const enrichedPenelitian = {
+    ...penRow,
+    is_creator: isCreator,
+    is_ketua: isKetua,
+    is_owner: isAdmin || isCreator || isKetua,
+  };
+
   res.status(201).json({
     data: {
-      dataPenelitian: findDataPenelitian.rows,
+      dataPenelitian: [enrichedPenelitian],
       anggotaPenelitian: anggotaPenelitian.rows,
       dataDokumen: findDataDokumen.rows,
     },
@@ -477,6 +580,8 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
 
 exports.editDataPenelitian = asyncHandler(async (req, res) => {
   const { penelitianId } = req.params;
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
   const data = req.body;
   const uploadedFiles = getAllUploadedFiles(req);
   const file = req.file;
@@ -498,6 +603,21 @@ exports.editDataPenelitian = asyncHandler(async (req, res) => {
       message: "Data not found",
     });
     return;
+  }
+
+  const canManage = await hasPenelitianManageAccess(
+    DB,
+    penelitianId,
+    findDataPenelitian.rows[0].user_id,
+    userLoginId,
+    isAdmin
+  );
+  if (!canManage) {
+    await cleanupUploadedFiles(uploadedFiles);
+    res.status(403);
+    throw new Error(
+      "Hanya Pembuat atau Ketua Penelitian yang dapat mengubah data penelitian ini."
+    );
   }
 
   if (findDataPenelitian.rows[0].status == 1) {
@@ -781,15 +901,31 @@ exports.editDataPenelitian = asyncHandler(async (req, res) => {
 
 exports.deleteDataPenelitian = asyncHandler(async (req, res) => {
   const { penelitianId } = req.params;
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
 
   const findData = await DB.query(
-    "SELECT * FROM tb_penelitian WHERE penelitian_id = $1",
+    "SELECT * FROM tb_penelitian WHERE penelitian_id = $1 AND is_deleted = false",
     [penelitianId]
   );
 
   if (!findData.rows.length) {
-    res.status(400);
+    res.status(404);
     throw new Error("Data not found.");
+  }
+
+  const canDelete = await hasPenelitianManageAccess(
+    DB,
+    penelitianId,
+    findData.rows[0].user_id,
+    userLoginId,
+    isAdmin
+  );
+  if (!canDelete) {
+    res.status(403);
+    throw new Error(
+      "Hanya Pembuat atau Ketua Penelitian yang dapat menghapus penelitian ini."
+    );
   }
 
   const created_at = unixTimestamp;
@@ -885,27 +1021,13 @@ exports.rejectedStatusPenelitian = asyncHandler(async (req, res) => {
   }
 });
 
-exports.filterDataPenelitian = asyncHandler(async (req, res) => {
-  const userLoginId = req.user.user_id;
-  const data = req.body;
-
-  const judul_kegiatan = data.judul_kegiatan || null;
-  const tahun_pelaksanaan = data.tahun_pelaksanaan || null;
-  const lama_kegiatan = data.lama_kegiatan || null;
-
-  const findData = await DB.query(
-    `SELECT * FROM filter_data_penelitian($1, $2, $3, $4)`,
-    [judul_kegiatan, tahun_pelaksanaan, lama_kegiatan, userLoginId]
-  );
-
-  res.status(201).json({
-    data: findData.rows,
-  });
-});
+exports.filterDataPenelitian = exports.getDataPenelitian;
 // ===================== END PENELITIAN ==========================
 
 // ===================== DOKUMEN PENELITIAN =====================
 exports.addDokumenPenelitian = asyncHandler(async (req, res) => {
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
   const data = req.body;
   const file = req.file;
   const tautan = data.tautan_dok ? String(data.tautan_dok).trim() : "";
@@ -925,6 +1047,23 @@ exports.addDokumenPenelitian = asyncHandler(async (req, res) => {
     }
     res.status(404);
     throw new Error("Data penelitian not found.");
+  }
+
+  const canManage = await hasPenelitianManageAccess(
+    DB,
+    data.penelitian_id,
+    findDataPenelitian.rows[0].user_id,
+    userLoginId,
+    isAdmin
+  );
+  if (!canManage) {
+    if (file && file.path) {
+      await fs.remove(file.path).catch(() => {});
+    }
+    res.status(403);
+    throw new Error(
+      "Hanya Pembuat atau Ketua Penelitian yang dapat menambah dokumen."
+    );
   }
 
   const namaDok = data.nama_dok
@@ -997,9 +1136,14 @@ exports.addDokumenPenelitian = asyncHandler(async (req, res) => {
 
 exports.detailDokumenPenelitian = asyncHandler(async (req, res) => {
   const { dokumenId } = req.params;
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
 
   const findDataDokumen = await DB.query(
-    "SELECT * FROM dokumen_penelitian WHERE dokumen_id = $1",
+    `SELECT dp.*, p.user_id AS pembuat_id
+     FROM dokumen_penelitian dp
+     JOIN tb_penelitian p ON p.penelitian_id = dp.penelitian_id
+     WHERE dp.dokumen_id = $1 AND p.is_deleted = false`,
     [dokumenId]
   );
 
@@ -1008,22 +1152,56 @@ exports.detailDokumenPenelitian = asyncHandler(async (req, res) => {
     throw new Error("Data not found.");
   }
 
+  const doc = findDataDokumen.rows[0];
+  const canManage = await hasPenelitianManageAccess(
+    DB,
+    doc.penelitian_id,
+    doc.pembuat_id,
+    userLoginId,
+    isAdmin
+  );
+  if (!canManage) {
+    res.status(403);
+    throw new Error(
+      "Hanya Pembuat atau Ketua Penelitian yang memiliki akses ke edit dokumen ini."
+    );
+  }
+
   res.status(201).json({
-    data: findDataDokumen.rows[0],
+    data: doc,
   });
 });
 
 exports.deleteDokumenPenelitian = asyncHandler(async (req, res) => {
   const { dokumenId } = req.params;
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
 
   const findData = await DB.query(
-    "SELECT * FROM dokumen_penelitian WHERE dokumen_id = $1",
+    `SELECT dp.*, p.user_id AS pembuat_id
+     FROM dokumen_penelitian dp
+     JOIN tb_penelitian p ON p.penelitian_id = dp.penelitian_id
+     WHERE dp.dokumen_id = $1 AND p.is_deleted = false`,
     [dokumenId]
   );
 
   if (!findData.rows.length) {
-    res.status(400);
+    res.status(404);
     throw new Error("Data not found.");
+  }
+
+  const canManage = await hasPenelitianManageAccess(
+    DB,
+    findData.rows[0].penelitian_id,
+    findData.rows[0].pembuat_id,
+    userLoginId,
+    isAdmin
+  );
+  if (!canManage) {
+    res.status(403);
+    throw new Error(
+      "Hanya Pembuat atau Ketua Penelitian yang dapat menghapus dokumen ini."
+    );
   }
 
   if (findData.rows[0].file) {
@@ -1040,11 +1218,16 @@ exports.deleteDokumenPenelitian = asyncHandler(async (req, res) => {
 
 exports.editDokumenPenelitian = asyncHandler(async (req, res) => {
   const { dokumenId } = req.params;
+  const userLoginId = req.user.user_id;
+  const isAdmin = req.user.role === "Admin";
   const file = req.file;
   const data = req.body;
 
   const findData = await DB.query(
-    "SELECT * FROM dokumen_penelitian WHERE dokumen_id = $1",
+    `SELECT dp.*, p.user_id AS pembuat_id
+     FROM dokumen_penelitian dp
+     JOIN tb_penelitian p ON p.penelitian_id = dp.penelitian_id
+     WHERE dp.dokumen_id = $1 AND p.is_deleted = false`,
     [dokumenId]
   );
 
@@ -1057,6 +1240,23 @@ exports.editDokumenPenelitian = asyncHandler(async (req, res) => {
   }
 
   const existing = findData.rows[0];
+
+  const canManage = await hasPenelitianManageAccess(
+    DB,
+    existing.penelitian_id,
+    existing.pembuat_id,
+    userLoginId,
+    isAdmin
+  );
+  if (!canManage) {
+    if (file && file.path) {
+      await fs.remove(file.path).catch(() => {});
+    }
+    res.status(403);
+    throw new Error(
+      "Hanya Pembuat atau Ketua Penelitian yang dapat mengubah dokumen ini."
+    );
+  }
 
   const finalNamaDok =
     data.nama_dok !== undefined ? String(data.nama_dok).trim() : existing.nama_dok;

@@ -7,16 +7,30 @@ const {
 } = require("../../utils/repoDashboardDosen");
 const { getMatkulByNpm } = require("../../helper/informatics");
 
+const SHARED_MEMBER_CHECK = {
+  tb_penelitian:
+    "EXISTS (SELECT 1 FROM anggota_penelitian ap WHERE ap.penelitian_id = t.penelitian_id AND ap.user_id = $1)",
+  tb_publikasi_karya:
+    "EXISTS (SELECT 1 FROM penulis_publikasi pp WHERE pp.publikasi_id = t.publikasi_id AND pp.user_id = $1)",
+  tb_hki:
+    "EXISTS (SELECT 1 FROM penulis_hki ph WHERE ph.hki_id = t.hki_id AND ph.user_id = $1)",
+};
+
 const getCount = async (table, userLoginId) => {
   try {
+    const sharedClause = SHARED_MEMBER_CHECK[table];
+    const ownershipCondition = sharedClause
+      ? `(t.user_id = $1 OR ${sharedClause})`
+      : `t.user_id = $1`;
+
     const result = await DB.query(
-      `SELECT COUNT(*) FROM ${table} WHERE user_id = $1 AND status = $2 AND is_deleted = $3`,
+      `SELECT COUNT(*) FROM ${table} t WHERE ${ownershipCondition} AND t.status = $2 AND t.is_deleted = $3`,
       [userLoginId, 1, false]
     );
     return result.rows[0].count;
   } catch (error) {
     console.error(`Error in getCount for table ${table}:`, error);
-    throw error; // Re-throw the error to propagate it up the call stack
+    throw error;
   }
 };
 

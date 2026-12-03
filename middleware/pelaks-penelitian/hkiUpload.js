@@ -2,47 +2,61 @@ const multer = require("multer");
 const path = require("path");
 const fs = require("fs-extra");
 
-// Set Up Storage for uploaded files
+const ALLOWED_EXT = new Set([
+  ".pdf",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".txt",
+]);
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-      const dir = "public/dokumen-hki";
-      fs.ensureDirSync(dir);
-      cb(null, dir);
+    const dir = "public/dokumen-hki";
+    fs.ensureDirSync(dir);
+    cb(null, dir);
   },
   filename: (req, file, cb) => {
-    cb(null, Date.now() + "-" + file.originalname);
+    const safeName = file.originalname.replace(/[^\w.\-() ]+/g, "_");
+    cb(null, Date.now() + "-" + Math.round(Math.random() * 1e6) + "-" + safeName);
   },
 });
 
-// Set up multer middleware for file uploads
 const fileUpload = multer({
-  storage: storage,
+  storage,
   fileFilter: (req, file, cb) => {
-    // Only accept image and PDF files
-    if (
-      file.mimetype.startsWith("image/") ||
-      file.mimetype === "application/pdf"
-    ) {
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    if (ALLOWED_EXT.has(ext)) {
       cb(null, true);
     } else {
-      cb(new Error("Only image and PDF files are allowed."));
+      cb(
+        new Error(
+          "Format file tidak didukung. Gunakan pdf, jpg, jpeg, png, doc, docx, xls, xlsx, atau txt."
+        )
+      );
     }
   },
   limits: {
-    fileSize: 20000000, // 10 MB file size limit
+    fileSize: 20 * 1024 * 1024, // 20 MB per file
+    files: 20,
   },
-}).single("file");
+}).any();
 
-// Middleware function to use multer for file uploads
 const hkiUpload = (req, res, next) => {
   fileUpload(req, res, (err) => {
     if (err) {
-      // Handle Multer errors
       if (err instanceof multer.MulterError) {
         return res.status(400).json({ message: err.message });
       }
-      // Handle other errors
-      return res.status(500).json({ message: err.message });
+      return res.status(400).json({ message: err.message });
+    }
+    if (Array.isArray(req.files) && req.files.length > 0 && !req.file) {
+      const singleFieldFile = req.files.find((f) => f.fieldname === "file");
+      req.file = singleFieldFile || req.files[0];
     }
     next();
   });

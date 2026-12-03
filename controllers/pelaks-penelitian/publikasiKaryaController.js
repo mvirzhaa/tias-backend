@@ -65,13 +65,14 @@ async function cleanupUploadedFiles(files) {
 }
 
 /**
- * Cek hak akses edit/hapus publikasi: Admin, Pembuat, atau Penulis Internal (semua user_id di penulis_publikasi)
+ * Cek hak akses edit/hapus/kelola dokumen publikasi:
+ * HANYA Admin, Pembuat, atau Corresponding Author (correspond = true)
  */
 async function hasAuthorAccess(client, publikasiId, creatorUserId, userLoginId, isAdmin) {
   if (isAdmin || creatorUserId === userLoginId) return true;
   const check = await client.query(
     `SELECT 1 FROM penulis_publikasi
-     WHERE publikasi_id = $1 AND user_id = $2
+     WHERE publikasi_id = $1 AND user_id = $2 AND correspond = true
      LIMIT 1`,
     [publikasiId, userLoginId]
   );
@@ -469,7 +470,7 @@ exports.getDataPublikasi = asyncHandler(async (req, res) => {
       (
         p.user_id = $1 OR EXISTS (
           SELECT 1 FROM penulis_publikasi pp 
-          WHERE pp.publikasi_id = p.publikasi_id AND pp.user_id = $1
+          WHERE pp.publikasi_id = p.publikasi_id AND pp.user_id = $1 AND pp.correspond = true
         )
       ) AS is_owner
     FROM tb_publikasi_karya p
@@ -535,7 +536,7 @@ exports.detailDataPublikasi = asyncHandler(async (req, res) => {
        (
          p.user_id = $2 OR EXISTS (
            SELECT 1 FROM penulis_publikasi pp 
-           WHERE pp.publikasi_id = p.publikasi_id AND pp.user_id = $2
+           WHERE pp.publikasi_id = p.publikasi_id AND pp.user_id = $2 AND pp.correspond = true
          )
        ) AS is_owner
      FROM tb_publikasi_karya p
