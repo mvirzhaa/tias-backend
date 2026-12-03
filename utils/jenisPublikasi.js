@@ -1,6 +1,8 @@
-const JENIS_BUKU = Object.freeze(["Buku referensi", "Buku lainnya"]);
+const JENIS_BUKU = Object.freeze(["BUKU", "Buku referensi", "Buku lainnya"]);
 
 const JENIS_ARTIKEL = Object.freeze([
+  "JURNAL",
+  "PROSIDING",
   "Jurnal internasional",
   "Jurnal internasional bereputasi",
   "Makalah ilmiah",
@@ -9,24 +11,19 @@ const JENIS_ARTIKEL = Object.freeze([
   "Artikel ilmiah",
 ]);
 
-/**
- * Menentukan kelompok jenis publikasi: 'BUKU' atau 'ARTIKEL'.
- * Jika jenis tidak dikenal, diperlakukan sebagai 'ARTIKEL' dan dilaporkan/dicatat.
- * 
- * @param {string} jenis
- * @returns {{ kelompok: 'BUKU' | 'ARTIKEL', isUnknown: boolean }}
- */
 function getKelompokJenis(jenis) {
   if (!jenis || typeof jenis !== "string") {
     return { kelompok: "ARTIKEL", isUnknown: true };
   }
 
   const trimmed = jenis.trim();
-  if (JENIS_BUKU.includes(trimmed)) {
+  const upper = trimmed.toUpperCase();
+
+  if (upper === "BUKU" || JENIS_BUKU.includes(trimmed)) {
     return { kelompok: "BUKU", isUnknown: false };
   }
 
-  if (JENIS_ARTIKEL.includes(trimmed)) {
+  if (upper === "JURNAL" || upper === "PROSIDING" || JENIS_ARTIKEL.includes(trimmed)) {
     return { kelompok: "ARTIKEL", isUnknown: false };
   }
 

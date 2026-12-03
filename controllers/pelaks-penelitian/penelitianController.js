@@ -4,9 +4,147 @@ const path = require("path");
 const fs = require("fs-extra");
 const { unixTimestamp, convertDate } = require("../../utils");
 
+async function withTransaction(fn) {
+  const client = await DB.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+function getAllUploadedFiles(req) {
+  const files = [];
+  const seenPaths = new Set();
+  if (Array.isArray(req.files)) {
+    for (const f of req.files) {
+      if (f && f.path && !seenPaths.has(f.path)) {
+        seenPaths.add(f.path);
+        files.push(f);
+      }
+    }
+  }
+  if (req.file && req.file.path && !seenPaths.has(req.file.path)) {
+    seenPaths.add(req.file.path);
+    files.push(req.file);
+  }
+  return files;
+}
+
+async function cleanupUploadedFiles(files) {
+  if (!Array.isArray(files)) return;
+  for (const f of files) {
+    if (f && f.path && (await fs.pathExists(f.path))) {
+      await fs.remove(f.path).catch(() => {});
+    }
+  }
+}
+
+const isValidUUIDHelper = (id) =>
+  typeof id === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id.trim());
+
+async function parseAndValidatePenelitianDocs(req, existingDocsMap = null, res = null) {
+  const data = req.body;
+  const uploadedFiles = getAllUploadedFiles(req);
+  const fileByField = new Map();
+  for (const f of uploadedFiles) {
+    fileByField.set(f.fieldname, f);
+  }
+
+  let rawDocs;
+  if (typeof data.dokumen === "string") {
+    try {
+      rawDocs = JSON.parse(data.dokumen);
+    } catch {
+      if (res) res.status(400);
+      throw new Error("Format JSON dokumen tidak valid.");
+    }
+  } else if (Array.isArray(data.dokumen)) {
+    rawDocs = data.dokumen;
+  } else {
+    if (res) res.status(400);
+    throw new Error("Data dokumen harus berupa array.");
+  }
+
+  if (!Array.isArray(rawDocs) || rawDocs.length === 0) {
+    if (res) res.status(400);
+    throw new Error("Minimal harus melampirkan 1 dokumen pendukung.");
+  }
+
+  const resolved = [];
+  for (let i = 0; i < rawDocs.length; i++) {
+    const item = rawDocs[i] || {};
+    const namaDok = String(item.nama_dok || "").trim();
+    const keteranganVal = String(item.keterangan ?? item.keterangan_dok ?? "").trim() || "-";
+    const tautanDok = item.tautan_dok ? String(item.tautan_dok).trim() : null;
+
+    let jenisDokumenId = null;
+    if (
+      item.jenis_dokumen_id !== undefined &&
+      item.jenis_dokumen_id !== null &&
+      String(item.jenis_dokumen_id).trim() !== ""
+    ) {
+      const parsedId = parseInt(item.jenis_dokumen_id, 10);
+      if (!isNaN(parsedId)) jenisDokumenId = parsedId;
+    }
+
+    const dokumenId =
+      item.dokumen_id && isValidUUIDHelper(item.dokumen_id)
+        ? String(item.dokumen_id).trim()
+        : null;
+    const existingDoc =
+      existingDocsMap && dokumenId ? existingDocsMap.get(dokumenId) || null : null;
+
+    const matchedFile =
+      (item.fileKey && fileByField.get(item.fileKey)) ||
+      (i === 0 && !item.fileKey && fileByField.get("file")) ||
+      null;
+
+    const effectiveFileName = matchedFile
+      ? matchedFile.filename
+      : existingDoc
+      ? existingDoc.file
+      : null;
+
+    const resolvedNama = namaDok || (matchedFile ? matchedFile.originalname : "");
+    if (!resolvedNama) {
+      if (res) res.status(400);
+      throw new Error(`Nama dokumen pada dokumen ke-${i + 1} wajib diisi.`);
+    }
+
+    if (!effectiveFileName && !tautanDok) {
+      if (res) res.status(400);
+      throw new Error(
+        `Dokumen "${resolvedNama}" wajib menyertakan file unggahan atau tautan dokumen.`
+      );
+    }
+
+    resolved.push({
+      dokumen_id: existingDoc ? existingDoc.dokumen_id : null,
+      nama_dok: resolvedNama,
+      jenis_dokumen_id: jenisDokumenId,
+      keterangan: keteranganVal,
+      tautan_dok: tautanDok,
+      file: effectiveFileName,
+      replacedOldFile:
+        matchedFile && existingDoc && existingDoc.file ? existingDoc.file : null,
+    });
+  }
+
+  return resolved;
+}
+
 // ====================  PENELITIAN ==========================
 exports.addDataPenelitian = asyncHandler(async (req, res) => {
   const userLoginId = req.user.user_id;
+  const uploadedFiles = getAllUploadedFiles(req);
 
   const user = await DB.query("SELECT * FROM tb_users WHERE user_id = $1", [
     userLoginId,
@@ -16,11 +154,6 @@ exports.addDataPenelitian = asyncHandler(async (req, res) => {
     const data = req.body;
     const file = req.file;
 
-    if (!file) {
-      res.status(400);
-      throw new Error("Please fill in one file.");
-    }
-
     if (
       !data.kategori_id ||
       !data.judul_kegiatan ||
@@ -29,23 +162,51 @@ exports.addDataPenelitian = asyncHandler(async (req, res) => {
       !data.tahun_kegiatan ||
       !data.tahun_pelaksanaan ||
       !data.lama_kegiatan ||
-      !data.anggota_penelitian ||
-      !data.nama_dok ||
-      !data.keterangan
+      !data.anggota_penelitian
     ) {
-      if (file && file.path) {
-        fs.unlink(file.path, (err) => {
-          if (err) console.log(err);
-        });
-      }
+      await cleanupUploadedFiles(uploadedFiles);
       res.status(400);
       throw new Error("Pleas fill in all the required fields.");
     }
 
-    // Validasi anggota penelitian wajib minimal 1 orang dengan UUID yang valid (internal user_id atau external ext_id)
-    const isValidUUID = (id) =>
-      typeof id === "string" &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id.trim());
+    let resolvedDocs = [];
+    try {
+      if (data.dokumen !== undefined) {
+        resolvedDocs = await parseAndValidatePenelitianDocs(req, null, res);
+      } else {
+        const tautanDok = data.tautan_dok ? String(data.tautan_dok).trim() : null;
+        if (!file && !tautanDok) {
+          res.status(400);
+          throw new Error("Please fill in one file or tautan dokumen.");
+        }
+        const namaDok =
+          data.nama_dok && String(data.nama_dok).trim() !== ""
+            ? String(data.nama_dok).trim()
+            : file
+            ? file.originalname
+            : "";
+        if (!namaDok) {
+          res.status(400);
+          throw new Error("Nama dokumen wajib diisi.");
+        }
+        resolvedDocs = [
+          {
+            dokumen_id: null,
+            nama_dok: namaDok,
+            jenis_dokumen_id: data.jenis_dokumen_id ? parseInt(data.jenis_dokumen_id, 10) || null : null,
+            keterangan: (data.keterangan || data.keterangan_dok || "-").trim(),
+            tautan_dok: tautanDok,
+            file: file ? file.filename : null,
+          },
+        ];
+      }
+    } catch (docErr) {
+      await cleanupUploadedFiles(uploadedFiles);
+      if (!res.statusCode || res.statusCode === 200) res.status(400);
+      throw docErr;
+    }
+
+    const isValidUUID = isValidUUIDHelper;
 
     let anggotaList = [];
     try {
@@ -62,18 +223,13 @@ exports.addDataPenelitian = asyncHandler(async (req, res) => {
       : [];
 
     if (validAnggota.length === 0) {
-      if (file && file.path) {
-        fs.unlink(file.path, (err) => {
-          if (err) console.log(err);
-        });
-      }
+      await cleanupUploadedFiles(uploadedFiles);
       res.status(400);
       throw new Error(
         "Anggota penelitian wajib diisi minimal 1 orang dan harus dipilih dari akun yang valid (tidak boleh kosong)."
       );
     }
 
-    // ==============PENELITIAN===================
     const penelitian = {
       kategori_id: data.kategori_id,
       judul_kegiatan: data.judul_kegiatan,
@@ -103,16 +259,12 @@ exports.addDataPenelitian = asyncHandler(async (req, res) => {
     };
 
     const existsNoSk = await DB.query(
-      "SELECT * FROM tb_penelitian WHERE no_sk_penugasan = $1",
+      "SELECT 1 FROM tb_penelitian WHERE no_sk_penugasan = $1 AND is_deleted = false",
       [penelitian.no_sk_penugasan]
     );
 
     if (existsNoSk.rows.length) {
-      if (file && file.path) {
-        fs.unlink(file.path, (err) => {
-          if (err) console.log(err);
-        });
-      }
+      await cleanupUploadedFiles(uploadedFiles);
       res.status(400);
       throw new Error("No SK Already Exists.");
     }
@@ -125,86 +277,80 @@ exports.addDataPenelitian = asyncHandler(async (req, res) => {
     const placeholders = keys.map((key, index) => `$${index + 1}`);
 
     try {
-      const saveDataPenelitian = await DB.query(
-        `INSERT INTO tb_penelitian(${keys.join(
-          ", "
-        )}) VALUES (${placeholders.join(", ")}) returning *`,
-        values
-      );
-
-      // ==============END PENELITIAN===================
-
-      const penelitianId = saveDataPenelitian.rows[0].penelitian_id;
-
-      // ==============ANGGOTA PENELITIAN===================
-      for (const anggota of validAnggota) {
-        const isUser = isValidUUID(anggota.user_id);
-        const isExt = isValidUUID(anggota.ext_id);
-
-        const anggotaPenelitian = {
-          penelitian_id: penelitianId,
-          user_id: isUser ? anggota.user_id : null,
-          ext_id: !isUser && isExt ? anggota.ext_id : null,
-          peran: anggota.peran || "Anggota",
-          status: anggota.status !== undefined ? anggota.status : true,
-        };
-
-        const keysDataAnggota = Object.keys(anggotaPenelitian);
-        const valuesDataAnggota = Object.values(anggotaPenelitian);
-        const placeholdersDataAnggota = keysDataAnggota.map(
-          (key, index) => `$${index + 1}`
-        );
-
-        await DB.query(
-          `INSERT INTO anggota_penelitian(${keysDataAnggota.join(
+      await withTransaction(async (client) => {
+        const saveDataPenelitian = await client.query(
+          `INSERT INTO tb_penelitian(${keys.join(
             ", "
-          )}) VALUES (${placeholdersDataAnggota.join(", ")}) returning *`,
-          valuesDataAnggota
+          )}) VALUES (${placeholders.join(", ")}) returning *`,
+          values
         );
-      }
-      // ==============END ANGGOTA PENELITIAN===================
 
-      // ==============DOKUMEN PENELITIAN===================
-      const dokumenPenelitian = {
-        penelitian_id: penelitianId,
-        nama_dok: data.nama_dok || (file ? file.originalname : "Dokumen Penelitian"),
-        keterangan: data.keterangan || "-",
-        tautan_dok: data.tautan_dok || null,
-        file: file ? file.filename : null,
-        jenis_dokumen_id: data.jenis_dokumen_id ? parseInt(data.jenis_dokumen_id) : null,
-        created_at: convert,
-      };
+        const penelitianId = saveDataPenelitian.rows[0].penelitian_id;
 
-      const keysDokumen = Object.keys(dokumenPenelitian);
-      const valuesDokumen = Object.values(dokumenPenelitian);
-      const placeholdersDokumen = keysDokumen.map(
-        (key, index) => `$${index + 1}`
-      );
+        for (const anggota of validAnggota) {
+          const isUser = isValidUUID(anggota.user_id);
+          const isExt = isValidUUID(anggota.ext_id);
 
-      await DB.query(
-        `INSERT INTO dokumen_penelitian(${keysDokumen.join(
-          ", "
-        )}) VALUES (${placeholdersDokumen.join(", ")}) returning *`,
-        valuesDokumen
-      );
+          const anggotaPenelitian = {
+            penelitian_id: penelitianId,
+            user_id: isUser ? anggota.user_id : null,
+            ext_id: !isUser && isExt ? anggota.ext_id : null,
+            peran: anggota.peran || "Anggota",
+            status: anggota.status !== undefined ? anggota.status : true,
+          };
 
-      // ==============END DOKUMEN PENELITIAN===================
+          const keysDataAnggota = Object.keys(anggotaPenelitian);
+          const valuesDataAnggota = Object.values(anggotaPenelitian);
+          const placeholdersDataAnggota = keysDataAnggota.map(
+            (key, index) => `$${index + 1}`
+          );
+
+          await client.query(
+            `INSERT INTO anggota_penelitian(${keysDataAnggota.join(
+              ", "
+            )}) VALUES (${placeholdersDataAnggota.join(", ")}) returning *`,
+            valuesDataAnggota
+          );
+        }
+
+        for (const doc of resolvedDocs) {
+          const dokumenPenelitian = {
+            penelitian_id: penelitianId,
+            nama_dok: doc.nama_dok,
+            keterangan: doc.keterangan || "-",
+            tautan_dok: doc.tautan_dok || null,
+            file: doc.file || null,
+            jenis_dokumen_id: doc.jenis_dokumen_id || null,
+            created_at: convert,
+          };
+
+          const keysDokumen = Object.keys(dokumenPenelitian);
+          const valuesDokumen = Object.values(dokumenPenelitian);
+          const placeholdersDokumen = keysDokumen.map(
+            (key, index) => `$${index + 1}`
+          );
+
+          await client.query(
+            `INSERT INTO dokumen_penelitian(${keysDokumen.join(
+              ", "
+            )}) VALUES (${placeholdersDokumen.join(", ")}) returning *`,
+            valuesDokumen
+          );
+        }
+      });
 
       res.status(200).json({
         message: "Successfull created data.",
       });
     } catch (dbErr) {
-      if (file && file.path) {
-        fs.unlink(file.path, (err) => {
-          if (err) console.log(err);
-        });
-      }
+      await cleanupUploadedFiles(uploadedFiles);
       console.error("Error inserting penelitian:", dbErr.message);
       res.status(400).json({
         message: dbErr.message || "Gagal menyimpan data penelitian.",
       });
     }
   } else {
+    await cleanupUploadedFiles(uploadedFiles);
     res.status(404);
     throw new Error("User not found.");
   }
@@ -239,6 +385,8 @@ exports.getDataPenelitian = asyncHandler(async (req, res) => {
 
     const offset = (page - 1) * limit;
 
+    const ownershipWhere = `(tb_penelitian.user_id = $1 OR EXISTS (SELECT 1 FROM anggota_penelitian ap WHERE ap.penelitian_id = tb_penelitian.penelitian_id AND ap.user_id = $1))`;
+
     const dataPenelitian = await DB.query(
       `SELECT tb_penelitian.*, 
               kategori_publikasi.nama_kategori, 
@@ -250,19 +398,19 @@ exports.getDataPenelitian = asyncHandler(async (req, res) => {
        LEFT JOIN kategori_publikasi ON tb_penelitian.kategori_id = kategori_publikasi.id 
        LEFT JOIN kelompok_bidang ON kelompok_bidang.id = tb_penelitian.kelompok_bidang_id
        LEFT JOIN skim_kegiatan ON skim_kegiatan.id = tb_penelitian.skim_id
-       WHERE user_id = $1 and is_deleted = $2 
+       WHERE ${ownershipWhere} AND tb_penelitian.is_deleted = $2 
        ORDER BY tb_penelitian.created_at DESC
        LIMIT $3 OFFSET $4`,
       [userLoginId, false, limit, offset]
     );
 
     const jumlahData = await DB.query(
-      "SELECT COUNT(*) FROM tb_penelitian WHERE user_id = $1  and is_deleted = $2",
+      `SELECT COUNT(*) FROM tb_penelitian WHERE ${ownershipWhere} AND tb_penelitian.is_deleted = $2`,
       [userLoginId, false]
     );
 
     const jumlahDataAcc = await DB.query(
-      "SELECT COUNT(*) FROM tb_penelitian WHERE user_id = $1 and status = $2  and is_deleted = $3",
+      `SELECT COUNT(*) FROM tb_penelitian WHERE ${ownershipWhere} AND tb_penelitian.status = $2 AND tb_penelitian.is_deleted = $3`,
       [userLoginId, 1, false]
     );
 
@@ -330,29 +478,22 @@ exports.detailDataPenelitian = asyncHandler(async (req, res) => {
 exports.editDataPenelitian = asyncHandler(async (req, res) => {
   const { penelitianId } = req.params;
   const data = req.body;
+  const uploadedFiles = getAllUploadedFiles(req);
   const file = req.file;
 
-  if (data.status) {
-    if (file && file.path) {
-      fs.unlink(file.path, (err) => {
-        if (err) console.log(err);
-      });
-    }
+  if ("status" in data && data.status !== undefined && data.status !== "") {
+    await cleanupUploadedFiles(uploadedFiles);
     res.status(400);
     throw new Error("Access Danied.");
   }
 
   const findDataPenelitian = await DB.query(
-    "SELECT * FROM tb_penelitian WHERE penelitian_id = $1",
+    "SELECT * FROM tb_penelitian WHERE penelitian_id = $1 AND is_deleted = false",
     [penelitianId]
   );
 
   if (!findDataPenelitian.rows.length) {
-    if (file && file.path) {
-      fs.unlink(file.path, (err) => {
-        if (err) console.log(err);
-      });
-    }
+    await cleanupUploadedFiles(uploadedFiles);
     res.status(404).json({
       message: "Data not found",
     });
@@ -360,16 +501,58 @@ exports.editDataPenelitian = asyncHandler(async (req, res) => {
   }
 
   if (findDataPenelitian.rows[0].status == 1) {
-    if (file && file.path) {
-      fs.unlink(file.path, (err) => {
-        if (err) console.log(err);
-      });
-    }
+    await cleanupUploadedFiles(uploadedFiles);
     res.status(400);
     throw new Error("Your data already approved.");
   }
 
-  // PENELITIAN
+  const existingDocsRes = await DB.query(
+    "SELECT * FROM dokumen_penelitian WHERE penelitian_id = $1",
+    [penelitianId]
+  );
+  const existingDocsMap = new Map();
+  for (const row of existingDocsRes.rows) {
+    existingDocsMap.set(row.dokumen_id, row);
+  }
+
+  let resolvedDocs = null;
+  if (data.dokumen !== undefined) {
+    try {
+      resolvedDocs = await parseAndValidatePenelitianDocs(req, existingDocsMap, res);
+    } catch (docErr) {
+      await cleanupUploadedFiles(uploadedFiles);
+      if (!res.statusCode || res.statusCode === 200) res.status(400);
+      throw docErr;
+    }
+  }
+
+  let validAnggota = null;
+  if (data.anggota_penelitian) {
+    let anggotaList = [];
+    try {
+      anggotaList =
+        typeof data.anggota_penelitian === "string"
+          ? JSON.parse(data.anggota_penelitian)
+          : data.anggota_penelitian;
+    } catch (err) {
+      anggotaList = [];
+    }
+
+    validAnggota = Array.isArray(anggotaList)
+      ? anggotaList.filter(
+          (a) => a && (isValidUUIDHelper(a.user_id) || isValidUUIDHelper(a.ext_id))
+        )
+      : [];
+
+    if (validAnggota.length === 0) {
+      await cleanupUploadedFiles(uploadedFiles);
+      res.status(400);
+      throw new Error(
+        "Anggota penelitian wajib diisi minimal 1 orang dan harus dipilih dari akun yang valid (tidak boleh kosong)."
+      );
+    }
+  }
+
   function filterData(obj) {
     const result = {};
     for (let prop in obj) {
@@ -430,142 +613,170 @@ exports.editDataPenelitian = asyncHandler(async (req, res) => {
   };
 
   const filteredObject = filterData(dataPenelitian);
+  const convert = convertDate(unixTimestamp);
+  const filesToDeleteAfterCommit = [];
 
-  const updated_at = unixTimestamp;
-  const convert = convertDate(updated_at);
+  try {
+    await withTransaction(async (client) => {
+      const entries = Object.entries({ ...filteredObject, updated_at: convert });
+      const setQuery = entries
+        .map(([key, _], index) => `${key} = $${index + 1}`)
+        .join(", ");
 
-  const entries = Object.entries({ ...filteredObject, updated_at: convert });
-  const setQuery = entries
-    .map(([key, _], index) => `${key} = $${index + 1}`)
-    .join(", ");
+      await client.query(
+        `UPDATE tb_penelitian SET ${setQuery} WHERE penelitian_id = $${entries.length + 1}`,
+        [...entries.map(([_, value]) => value), findDataPenelitian.rows[0].penelitian_id]
+      );
 
-  await DB.query(
-    `UPDATE tb_penelitian SET ${setQuery} WHERE penelitian_id = $${entries.length + 1}`,
-    [...entries.map(([_, value]) => value), findDataPenelitian.rows[0].penelitian_id]
-  );
-  // END PENELITIAN
+      if (validAnggota !== null) {
+        await client.query(
+          "DELETE FROM anggota_penelitian WHERE penelitian_id = $1",
+          [penelitianId]
+        );
 
-  // ANGGOTA PENELITIAN
-  if (data.anggota_penelitian) {
-    let anggotaList = [];
-    try {
-      anggotaList =
-        typeof data.anggota_penelitian === "string"
-          ? JSON.parse(data.anggota_penelitian)
-          : data.anggota_penelitian;
-    } catch (err) {
-      console.warn("Gagal parse anggota_penelitian:", err.message);
-      anggotaList = [];
-    }
+        for (const anggota of validAnggota) {
+          const isUser = isValidUUIDHelper(anggota.user_id);
+          const isExt = isValidUUIDHelper(anggota.ext_id);
 
-    const isValidUUID = (id) =>
-      typeof id === "string" &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id.trim());
+          const anggotaPenelitian = {
+            penelitian_id: penelitianId,
+            user_id: isUser ? anggota.user_id : null,
+            ext_id: !isUser && isExt ? anggota.ext_id : null,
+            peran: anggota.peran || "Anggota",
+            status: anggota.status !== undefined ? anggota.status : true,
+          };
 
-    const validAnggota = Array.isArray(anggotaList)
-      ? anggotaList.filter((a) => a && (isValidUUID(a.user_id) || isValidUUID(a.ext_id)))
-      : [];
+          const keysDataAnggota = Object.keys(anggotaPenelitian);
+          const valuesDataAnggota = Object.values(anggotaPenelitian);
+          const placeholdersDataAnggota = keysDataAnggota.map(
+            (key, index) => `$${index + 1}`
+          );
 
-    if (validAnggota.length === 0) {
-      if (file && file.path) {
-        fs.unlink(file.path, (err) => {
-          if (err) console.log(err);
-        });
+          await client.query(
+            `INSERT INTO anggota_penelitian(${keysDataAnggota.join(
+              ", "
+            )}) VALUES (${placeholdersDataAnggota.join(", ")}) returning *`,
+            valuesDataAnggota
+          );
+        }
       }
-      res.status(400);
-      throw new Error(
-        "Anggota penelitian wajib diisi minimal 1 orang dan harus dipilih dari akun yang valid (tidak boleh kosong)."
-      );
-    }
 
-    await DB.query(
-      "DELETE FROM anggota_penelitian WHERE penelitian_id = $1",
-      [penelitianId]
-    );
+      if (resolvedDocs !== null) {
+        const keptDocIds = new Set();
 
-    for (const anggota of validAnggota) {
-      const isUser = isValidUUID(anggota.user_id);
-      const isExt = isValidUUID(anggota.ext_id);
+        for (const doc of resolvedDocs) {
+          if (doc.dokumen_id) {
+            keptDocIds.add(doc.dokumen_id);
+            await client.query(
+              `UPDATE dokumen_penelitian
+               SET nama_dok = $1,
+                   jenis_dokumen_id = $2,
+                   keterangan = $3,
+                   tautan_dok = $4,
+                   file = $5,
+                   updated_at = $6
+               WHERE dokumen_id = $7 AND penelitian_id = $8`,
+              [
+                doc.nama_dok,
+                doc.jenis_dokumen_id,
+                doc.keterangan,
+                doc.tautan_dok,
+                doc.file,
+                convert,
+                doc.dokumen_id,
+                penelitianId,
+              ]
+            );
+            if (doc.replacedOldFile) {
+              filesToDeleteAfterCommit.push(doc.replacedOldFile);
+            }
+          } else {
+            await client.query(
+              `INSERT INTO dokumen_penelitian
+                 (penelitian_id, nama_dok, jenis_dokumen_id, keterangan, tautan_dok, file, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [
+                penelitianId,
+                doc.nama_dok,
+                doc.jenis_dokumen_id,
+                doc.keterangan,
+                doc.tautan_dok,
+                doc.file,
+                convert,
+              ]
+            );
+          }
+        }
 
-      const anggotaPenelitian = {
-        penelitian_id: penelitianId,
-        user_id: isUser ? anggota.user_id : null,
-        ext_id: !isUser && isExt ? anggota.ext_id : null,
-        peran: anggota.peran || "Anggota",
-        status: anggota.status !== undefined ? anggota.status : true,
-      };
+        for (const [oldDocId, oldDocRow] of existingDocsMap.entries()) {
+          if (!keptDocIds.has(oldDocId)) {
+            await client.query(
+              `DELETE FROM dokumen_penelitian WHERE dokumen_id = $1 AND penelitian_id = $2`,
+              [oldDocId, penelitianId]
+            );
+            if (oldDocRow.file) {
+              filesToDeleteAfterCommit.push(oldDocRow.file);
+            }
+          }
+        }
+      } else if (data.nama_dok || data.keterangan || data.tautan_dok || file) {
+        if (!file && !data.tautan_dok) {
+          const err = new Error("Please fill in file or link dokumen.");
+          err.statusCode = 400;
+          throw err;
+        }
+        if (!data.nama_dok || !data.keterangan) {
+          const err = new Error("Please fill in all the required dokumen fields.");
+          err.statusCode = 400;
+          throw err;
+        }
 
-      const keysDataAnggota = Object.keys(anggotaPenelitian);
-      const valuesDataAnggota = Object.values(anggotaPenelitian);
-      const placeholdersDataAnggota = keysDataAnggota.map(
-        (key, index) => `$${index + 1}`
-      );
+        const dokumen = {
+          nama_dok: data.nama_dok,
+          keterangan: data.keterangan,
+          tautan_dok: data.tautan_dok || null,
+          jenis_dokumen_id: data.jenis_dokumen_id ? parseInt(data.jenis_dokumen_id) : undefined,
+        };
 
-      await DB.query(
-        `INSERT INTO anggota_penelitian(${keysDataAnggota.join(
-          ", "
-        )}) VALUES (${placeholdersDataAnggota.join(", ")}) returning *`,
-        valuesDataAnggota
-      );
-    }
-  }
-  // END ANGGOTA PENELITIAN
+        const filteredDokumen = filterData(dokumen);
+        const keys = [
+          "penelitian_id",
+          ...Object.keys(filteredDokumen),
+          "file",
+          "created_at",
+        ];
+        const values = [
+          penelitianId,
+          ...Object.values(filteredDokumen),
+          file ? file.filename : null,
+          convert,
+        ];
+        const placeholders = keys.map((key, index) => `$${index + 1}`);
 
-  // Add Dokumen
-  if (data.nama_dok || data.keterangan || data.tautan_dok || file) {
-    if (!file && !data.tautan_dok) {
-      res.status(400);
-      throw new Error("Please fill in file or link dokumen.");
-    }
-
-    if (!data.nama_dok || !data.keterangan) {
-      if (file && file.path) {
-        fs.unlink(file.path, (err) => {
-          if (err) console.log(err);
-        });
+        await client.query(
+          `INSERT INTO dokumen_penelitian(${keys.join(
+            ", "
+          )}) VALUES (${placeholders.join(", ")}) returning *`,
+          values
+        );
       }
-      res.status(400);
-      throw new Error("Please fill in all the required dokumen fields.");
+    });
+
+    for (const oldFileName of filesToDeleteAfterCommit) {
+      const oldPath = path.join("public/dokumen-penelitian", oldFileName);
+      if (await fs.pathExists(oldPath)) {
+        await fs.remove(oldPath).catch(() => {});
+      }
     }
 
-    const dokumen = {
-      nama_dok: data.nama_dok,
-      keterangan: data.keterangan,
-      tautan_dok: data.tautan_dok || null,
-      jenis_dokumen_id: data.jenis_dokumen_id ? parseInt(data.jenis_dokumen_id) : undefined,
-    };
-
-    const filteredDokumen = filterData(dokumen);
-
-    const created_at = unixTimestamp;
-    const convert = convertDate(created_at);
-
-    const keys = [
-      "penelitian_id",
-      ...Object.keys(filteredDokumen),
-      "file",
-      "created_at",
-    ];
-    const values = [
-      penelitianId,
-      ...Object.values(filteredDokumen),
-      file ? file.filename : null,
-      convert,
-    ];
-    const placeholders = keys.map((key, index) => `$${index + 1}`);
-
-    await DB.query(
-      `INSERT INTO dokumen_penelitian(${keys.join(
-        ", "
-      )}) VALUES (${placeholders.join(", ")}) returning *`,
-      values
-    );
+    res.status(201).json({
+      message: "Successfully update data.",
+    });
+  } catch (err) {
+    await cleanupUploadedFiles(uploadedFiles);
+    if (err.statusCode) res.status(err.statusCode);
+    throw err;
   }
-  // END DOCUMENT
-
-  res.status(201).json({
-    message: "Successfully update data.",
-  });
 });
 
 exports.deleteDataPenelitian = asyncHandler(async (req, res) => {
@@ -697,62 +908,83 @@ exports.filterDataPenelitian = asyncHandler(async (req, res) => {
 exports.addDokumenPenelitian = asyncHandler(async (req, res) => {
   const data = req.body;
   const file = req.file;
+  const tautan = data.tautan_dok ? String(data.tautan_dok).trim() : "";
 
-  if (!file) {
+  if (!file && !tautan) {
     res.status(400);
-    throw new Error("Please fill in one file.");
+    throw new Error("Wajib melampirkan minimal File atau Tautan Dokumen.");
   }
 
   const findDataPenelitian = await DB.query(
-    "SELECT * FROM tb_penelitian WHERE penelitian_id = $1",
+    "SELECT * FROM tb_penelitian WHERE penelitian_id = $1 AND is_deleted = false",
     [data.penelitian_id]
   );
   if (!findDataPenelitian.rows.length) {
     if (file && file.path) {
-      fs.unlink(file.path, (err) => {
-        if (err) console.log(err);
-      });
+      await fs.remove(file.path).catch(() => {});
     }
     res.status(404);
     throw new Error("Data penelitian not found.");
   }
 
-  if (!data.nama_dok || !data.keterangan || !data.jenis_dokumen_id) {
+  const namaDok = data.nama_dok
+    ? String(data.nama_dok).trim()
+    : file
+    ? file.originalname
+    : "";
+
+  if (!namaDok) {
     if (file && file.path) {
-      fs.unlink(file.path, (err) => {
-        if (err) console.log(err);
-      });
+      await fs.remove(file.path).catch(() => {});
     }
     res.status(400);
-    throw new Error("Please fill in all the required fields (Jenis Dokumen, Nama Dokumen, Keterangan).");
+    throw new Error("Nama Dokumen wajib diisi.");
   }
+
+  let parsedJenisId = null;
+  if (
+    data.jenis_dokumen_id !== undefined &&
+    data.jenis_dokumen_id !== null &&
+    String(data.jenis_dokumen_id).trim() !== ""
+  ) {
+    const numId = parseInt(data.jenis_dokumen_id, 10);
+    if (!Number.isInteger(numId) || numId < 1) {
+      if (file && file.path) {
+        await fs.remove(file.path).catch(() => {});
+      }
+      res.status(400);
+      throw new Error("Jenis Dokumen tidak valid.");
+    }
+    parsedJenisId = numId;
+  }
+
+  const keteranganVal =
+    data.keterangan !== undefined
+      ? String(data.keterangan).trim()
+      : data.keterangan_dok !== undefined
+      ? String(data.keterangan_dok).trim()
+      : "";
 
   const created_at = unixTimestamp;
   const convert = convertDate(created_at);
 
-  const dokumenData = {
-    penelitian_id: data.penelitian_id,
-    jenis_dokumen_id: data.jenis_dokumen_id ? parseInt(data.jenis_dokumen_id) : null,
-    nama_dok: data.nama_dok,
-    keterangan: data.keterangan,
-    tautan_dok: data.tautan_dok || null,
-    file: file.filename,
-    created_at: convert,
-  };
-
-  const keys = Object.keys(dokumenData);
-  const values = Object.values(dokumenData);
-  const placeholders = keys.map((key, index) => `$${index + 1}`);
-
-  // save data
   const saveData = await DB.query(
-    `INSERT INTO dokumen_penelitian(${keys.join(
-      ", "
-    )}) VALUES (${placeholders.join(", ")}) returning *`,
-    values
+    `INSERT INTO dokumen_penelitian
+       (penelitian_id, jenis_dokumen_id, nama_dok, keterangan, tautan_dok, file, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     RETURNING *`,
+    [
+      data.penelitian_id,
+      parsedJenisId,
+      namaDok,
+      keteranganVal,
+      tautan || null,
+      file ? file.filename : null,
+      convert,
+    ]
   );
 
-  if (saveData.rows) {
+  if (saveData.rows && saveData.rows.length) {
     res.status(200).json({
       message: "Successfull created data.",
       data: saveData.rows[0],
@@ -795,9 +1027,9 @@ exports.deleteDokumenPenelitian = asyncHandler(async (req, res) => {
   }
 
   if (findData.rows[0].file) {
-    await fs.remove(
-      path.join(`public/dokumen-penelitian/${findData.rows[0].file}`)
-    );
+    await fs
+      .remove(path.join(`public/dokumen-penelitian/${findData.rows[0].file}`))
+      .catch(() => {});
   }
   await DB.query("DELETE FROM dokumen_penelitian WHERE dokumen_id = $1", [
     findData.rows[0].dokumen_id,
@@ -816,62 +1048,98 @@ exports.editDokumenPenelitian = asyncHandler(async (req, res) => {
     [dokumenId]
   );
 
-  if (findData.rows.length) {
-    if (!file) {
-      const updated_at = unixTimestamp;
-      const convert = convertDate(updated_at);
-
-      const entries = Object.entries({ ...data, updated_at: convert });
-      const setQuery = entries
-        .map(([key, _], index) => `${key} = $${index + 1}`)
-        .join(", ");
-
-      const saveData = await DB.query(
-        `UPDATE dokumen_penelitian SET ${setQuery} WHERE dokumen_id = $${entries.length + 1} returning *`,
-        [...entries.map(([_, value]) => value), findData.rows[0].dokumen_id]
-      );
-
-      res.status(201).json({
-        message: "Successfully update data.",
-        data: saveData.rows[0],
-      });
-    } else {
-      if (findData.rows[0].file) {
-        await fs.remove(
-          path.join(`public/dokumen-penelitian/${findData.rows[0].file}`)
-        );
-      }
-      const updated_at = unixTimestamp;
-      const convert = convertDate(updated_at);
-
-      const entries = Object.entries({
-        ...data,
-        file: file.filename,
-        updated_at: convert,
-      });
-      const setQuery = entries
-        .map(([key, _], index) => `${key} = $${index + 1}`)
-        .join(", ");
-
-      const saveData = await DB.query(
-        `UPDATE dokumen_penelitian SET ${setQuery} WHERE dokumen_id = $${entries.length + 1} returning *`,
-        [...entries.map(([_, value]) => value), findData.rows[0].dokumen_id]
-      );
-
-      res.status(201).json({
-        message: "Successfully update data.",
-        data: saveData.rows[0],
-      });
-    }
-  } else {
+  if (!findData.rows.length) {
     if (file && file.path) {
-      fs.unlink(file.path, (err) => {
-        if (err) console.log(err);
-      });
+      await fs.remove(file.path).catch(() => {});
     }
     res.status(404);
     throw new Error("Data not found.");
   }
+
+  const existing = findData.rows[0];
+
+  const finalNamaDok =
+    data.nama_dok !== undefined ? String(data.nama_dok).trim() : existing.nama_dok;
+  if (!finalNamaDok) {
+    if (file && file.path) {
+      await fs.remove(file.path).catch(() => {});
+    }
+    res.status(400);
+    throw new Error("Nama Dokumen wajib diisi.");
+  }
+
+  let finalJenisId = existing.jenis_dokumen_id;
+  if (data.jenis_dokumen_id !== undefined) {
+    if (data.jenis_dokumen_id === null || String(data.jenis_dokumen_id).trim() === "") {
+      finalJenisId = null;
+    } else {
+      const parsed = parseInt(data.jenis_dokumen_id, 10);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        if (file && file.path) {
+          await fs.remove(file.path).catch(() => {});
+        }
+        res.status(400);
+        throw new Error("Jenis Dokumen tidak valid.");
+      }
+      finalJenisId = parsed;
+    }
+  }
+
+  const finalKeterangan =
+    data.keterangan !== undefined
+      ? String(data.keterangan).trim()
+      : data.keterangan_dok !== undefined
+      ? String(data.keterangan_dok).trim()
+      : existing.keterangan || "";
+
+  const finalTautan =
+    data.tautan_dok !== undefined
+      ? String(data.tautan_dok).trim() || null
+      : existing.tautan_dok;
+
+  const finalFile = file ? file.filename : existing.file;
+
+  if (!finalFile && !finalTautan) {
+    if (file && file.path) {
+      await fs.remove(file.path).catch(() => {});
+    }
+    res.status(400);
+    throw new Error("Dokumen wajib memiliki minimal File atau Tautan Dokumen.");
+  }
+
+  const convert = convertDate(unixTimestamp);
+
+  const saveData = await DB.query(
+    `UPDATE dokumen_penelitian
+     SET jenis_dokumen_id = $1,
+         nama_dok = $2,
+         keterangan = $3,
+         tautan_dok = $4,
+         file = $5,
+         updated_at = $6
+     WHERE dokumen_id = $7
+     RETURNING *`,
+    [
+      finalJenisId,
+      finalNamaDok,
+      finalKeterangan,
+      finalTautan,
+      finalFile,
+      convert,
+      existing.dokumen_id,
+    ]
+  );
+
+  if (file && existing.file && existing.file !== file.filename) {
+    await fs
+      .remove(path.join(`public/dokumen-penelitian/${existing.file}`))
+      .catch(() => {});
+  }
+
+  res.status(201).json({
+    message: "Successfully update data.",
+    data: saveData.rows[0],
+  });
 });
 // ===================== END DOKUMEN PENELITIAN ===================
 

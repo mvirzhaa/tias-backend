@@ -2,48 +2,60 @@ const multer = require("multer");
 const path = require("path");
 const fs = require("fs-extra");
 
+const ALLOWED_EXTENSIONS = new Set([
+  ".pdf",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".txt",
+]);
 
-// Set Up Storage for uploaded files
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-      const dir = "public/dokumen-publikasi-karya";
-      fs.ensureDirSync(dir);
-      cb(null, dir);
+    const dir = "public/dokumen-publikasi-karya";
+    fs.ensureDirSync(dir);
+    cb(null, dir);
   },
   filename: (req, file, cb) => {
-    cb(null, Date.now() + "-" + file.originalname);
+    const cleanName = String(file.originalname || "dokumen").replace(/\s+/g, "_");
+    cb(null, Date.now() + "-" + Math.round(Math.random() * 1e6) + "-" + cleanName);
   },
 });
 
-// Set up multer middleware for file uploads
-const fileUpload = multer({
+const upload = multer({
   storage: storage,
   fileFilter: (req, file, cb) => {
-    // Only accept image and PDF files
-    if (
-      file.mimetype.startsWith("image/") ||
-      file.mimetype === "application/pdf"
-    ) {
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    const mime = String(file.mimetype || "").toLowerCase();
+    if (ALLOWED_EXTENSIONS.has(ext) || mime.startsWith("image/") || mime === "application/pdf") {
       cb(null, true);
     } else {
-      cb(new Error("Only image and PDF files are allowed."));
+      cb(
+        new Error(
+          "Jenis file tidak diizinkan. Format yang diterima: pdf, jpg, jpeg, png, doc, docx, xls, xlsx, txt."
+        )
+      );
     }
   },
   limits: {
-    fileSize: 20000000, // 10 MB file size limit
+    fileSize: 20 * 1024 * 1024, // 20 MB per file
+    files: 20,
   },
-}).single("file");
+}).any();
 
-// Middleware function to use multer for file uploads
 const publikasiKaryaUpload = (req, res, next) => {
-  fileUpload(req, res, (err) => {
+  upload(req, res, (err) => {
     if (err) {
-      // Handle Multer errors
-      if (err instanceof multer.MulterError) {
-        return res.status(400).json({ message: err.message });
-      }
-      // Handle other errors
-      return res.status(500).json({ message: err.message });
+      return res.status(400).json({ message: err.message });
+    }
+    if (!req.file && Array.isArray(req.files) && req.files.length > 0) {
+      req.file =
+        req.files.find((f) => f.fieldname === "file" || f.fieldname === "file_profesi") ||
+        req.files[0];
     }
     next();
   });

@@ -87,6 +87,12 @@ router.patch(
   dokumenPenelitianUpload,
   editDataPenelitian
 );
+router.put(
+  "/editPenelitian/:penelitianId",
+  protected,
+  dokumenPenelitianUpload,
+  editDataPenelitian
+);
 router.delete(
   "/deletePenelitian/:penelitianId",
   protected,

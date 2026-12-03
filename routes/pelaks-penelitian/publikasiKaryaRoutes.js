@@ -31,6 +31,12 @@ router.patch(
   publikasiKaryaUpload,
   editDataPublikasi
 );
+router.put(
+  "/editPublikasi/:publikasiId",
+  protected,
+  publikasiKaryaUpload,
+  editDataPublikasi
+);
 router.delete("/deletePublikasi/:publikasiId", protected, deleteDataPublikasi);
 router.patch(
   "/approveStatus/:publikasiId",
